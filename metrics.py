@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import argparse
 
-from topaz.metrics import precision_recall_curve
 from topaz.utils.conversions import boxes_to_coordinates
 
 
@@ -17,14 +16,16 @@ parser = argparse.ArgumentParser(
     )
 
 def add_arguments(parser):
-    parser.add_argument('-fp','--files-predicted', help='path to predicted box files')
+    parser.add_argument('-fp','--files-pred', help='path to predicted box files')
     parser.add_argument('-ft','--files-truth', help='path to groundtruth box files')
     parser.add_argument('-o','--outfile', help='path to groundtruth box files',default=None)
 
     parser.add_argument('-r', '--assignment-radius', required=True, type=int, help='maximum distance between prediction and labeled target allowed for considering them a match')
+    parser.add_argument('-c', '--confidence', default = 0, type=float, help='confidence cutoff')
+
     return parser
 
-def IOU(dists,radius):
+def IOU_spa(dists,radius):
   
     dists = np.min(dists,axis = 0)
     dists[ np.isinf(dists) ] = radius
@@ -38,7 +39,7 @@ def IOU(dists,radius):
 
     return iou/float(len(dists))
 
-def DICE(dists,radius):
+def DICE_spa(dists,radius):
 
     dists = np.min(dists,axis = 0)
     dists[ np.isinf(dists) ] = radius
@@ -52,13 +53,45 @@ def DICE(dists,radius):
 
     return dice/float(len(dists))
 
-def match_coordinates(targets, preds, radius):
-    d1 = (preds[:,np.newaxis] - targets[np.newaxis])**2
+def IOU_tomo(dists,radius):
+  
+    dists = np.min(dists,axis = 0)
+    dists[ np.isinf(dists) ] = radius
+    
+    inter_arrA = np.add(dists,4*radius)
 
+    inter_arrB = np.power(np.subtract(2*radius,dists),2)
+
+    inter_arr = (1.0/12.0)*np.pi*inter_arrA*inter_arrB
+    
+    iou_arr = inter_arr/(8.0/3.0*np.pi*(radius**3) - inter_arr)     
+
+    iou =np.sum(iou_arr)
+
+    return iou/float(len(dists))
+
+def DICE_tomo(dists,radius):
+
+    dists = np.min(dists,axis = 0)
+    dists[ np.isinf(dists) ] = radius
+
+    inter_arrA = np.add(dists,4*radius)
+
+    inter_arrB = np.power(np.subtract(2*radius,dists),2)
+
+    inter_arr = (1.0/12.0)*np.pi*inter_arrA*inter_arrB
+
+    dice_arr = inter_arr/(4.0/3.0*np.pi*radius**3) 
+
+    dice = np.sum(dice_arr)
+
+    return dice/float(len(dists))
+
+def match_coordinates(targets, preds, radius,mode = "spa"):
+    d1 = (preds[:,np.newaxis] - targets[np.newaxis])**2
 
     d2 = np.sum(d1, 2)
 
-    cost1 = d1 - radius*radius
     cost = d2 - radius*radius/4
     d2[d2 > radius*radius/4] = np.inf
 
@@ -79,9 +112,15 @@ def match_coordinates(targets, preds, radius):
     else:
         F1 = 2*precision*recall/(precision+recall) 
 
-    iou = IOU(d,radius)
+    if mode == "spa":
+        iou = IOU_spa(d,radius)
 
-    dice = DICE(d, radius)
+        dice = DICE_spa(d, radius)
+    
+    if mode == "tomo":
+        iou = IOU_tomo(d,radius)
+
+        dice = DICE_tomo(d, radius)
 
     return precision, recall, F1, iou, dice
 
@@ -93,7 +132,7 @@ def read_cbox(file_in):
     arr_in = []
     for l in lines:
 
-        entry = np.array(l.split(' '))
+        entry = np.array(l.split())
         if len(arr_in) == 0:
 
             arr_in = entry
@@ -108,18 +147,17 @@ def read_cbox(file_in):
             arr_in = arr_in[np.newaxis]
         return arr_in.astype(float)
 
-def cbox_to_coord(data):
+def cbox2coord(data):
 
     coords = []
 
-
-
+    print(data)
     for i in range(len(data)):
 
 
         coord_tmp  = np.array([data[i,0]+data[i,3]/2,
         data[i,1]+data[i,4]/2])
-        #print(coord_tmp.ndim)
+        #print(coord_tmp.shape)
 
         if len(coords) == 0:
 
@@ -134,18 +172,33 @@ def cbox_to_coord(data):
 
 
     return coords
-	
+
+def read_coords(coord_file):
+    print(coord_file[-5:])
+    if coord_file[-5:] == ".cbox":
+        print("hello")
+
+        return read_cbox(coord_file)
+
+    elif coord_file[-4:] == ".box":
+         return pd.read_csv(coord_file, sep = '\t', header=None).values
+        
 
 def main(args):
 
-    Metrics(args.files_truth, args.files_pred, args.outfile,args.assignment_radius)
+    Metrics(args.files_truth, args.files_pred, args.assignment_radius, args.outfile,  conf_cutoff = args.confidence)
 
-def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
+def Metrics(truth_dir, pred_dir, match_radius, outfile, average_file ="average", conf_cutoff = 0.1):
 
     files_truth = glob(truth_dir+'*')
 
     files_pred = glob(pred_dir+'*')
+    #print(files_truth)
 
+    if not os.path.exists(average_file+".csv"):
+        with open(average_file+".csv","w") as av_file:
+
+            av_file.write("id,precision,recall,F1,IOU,dice,diff,precision_err,recall_err,F1_err,IOU_err,dice_err,diff_err\n")
 
     if len(files_pred) == 0:
         return None 
@@ -163,15 +216,28 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
 
         file_id = filet.split('/')[-1].split('.')[0]
         filep = [i for i in glob(pred_dir+'*') if file_id in i ]
-
         if len(filep) == 0:
             continue
 
         filep = filep[0]
         files_pred.append(filep)
         try:
-            target_data = pd.read_csv(filet, sep = '\t', header=None)
-            predict_data = read_cbox(filep)
+            
+            target_data = read_coords(filet)
+            predict_data = read_coords(filep)
+            print(predict_data)
+            
+            if len(predict_data) == 0:
+
+                prec_arr.append(0.)
+                rec_arr.append(0.)
+                f1_arr.append(0.)
+                iou_arr.append(0.)
+                dice_arr.append(0.)
+                diff_arr.append(0.)
+                continue
+            
+            predict_data = predict_data[predict_data[:,8]>conf_cutoff]
 
             if len(predict_data) == 0:
 
@@ -183,8 +249,10 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
                 diff_arr.append(0.)
                 continue
                 
-            targets = boxes_to_coordinates(target_data.values)
-            predicts = cbox_to_coord(predict_data)
+            targets = boxes_to_coordinates(target_data)
+            predicts = cbox2coord(predict_data)
+
+
             
             if len(size_arr) == 0:
                 size_arr = predict_data[:,6]
@@ -192,8 +260,7 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
                 size_arr = np.append(size_arr,predict_data[:,6])
             targets = targets.astype(float)
             predicts = predicts.astype(float)
-            #print(predicts)
-            #print(targets)
+
             precision, recall, F1, iou, dice = match_coordinates(targets, predicts, match_radius)
             prec_arr.append(precision)
             rec_arr.append(recall)
@@ -211,9 +278,7 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
             dice_arr.append(0.)
             diff_arr.append(0.)
             continue
-            print('CSV file is empty')
-
-    #print(size_arr.shape)
+    """
     print(np.mean(size_arr))
     print(len(files_pred))
     print(len(prec_arr))
@@ -222,7 +287,7 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
     print(len(iou_arr))
     print(len(dice_arr))
     print(len(diff_arr))
-
+    """
     met_df = pd.DataFrame({'file':files_pred, 'precision':prec_arr, 'recall':rec_arr, 
                 'F1':f1_arr,'IOU':iou_arr, 'dice':dice_arr, 'diff': diff_arr})
 
@@ -232,13 +297,15 @@ def Metrics(truth_dir, pred_dir, match_radius, outfile,average_file):
         met_df.to_csv('metrics.csv',index=False)
 
     met_vals = met_df.values[:,1:].astype(float)
-    print(met_vals.shape)
+    #print(met_vals.shape)
     met_av = np.mean(met_vals, axis=0)
     met_std = np.std(met_vals, axis=0)
 
+ 
+
     with open(average_file+".csv", "a+") as av_file:
 
-        av_file.write(str(outfile)+','+','.join(met_av.astype(str))+','+','.join(met_std.astype(str))+'\n')
+        av_file.write(f"{outfile},{','.join(met_av.astype(str))},{','.join(met_std.astype(str))}\n")
 
 
 if __name__ == '__main__':
